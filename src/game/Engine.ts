@@ -6,6 +6,7 @@ import { Arena } from './Arena.js';
 import { Ball } from './Ball.js';
 import { Bot } from './Bot.js';
 import type { Controls } from '../ui/Controls.js';
+import type { MarkerTracker } from '../ar/MarkerTracker.js';
 
 export type GamePhase = 'waiting' | 'playing' | 'gameover';
 
@@ -32,6 +33,11 @@ export class Engine {
   private targetState: GameStateSnapshot | null = null;
   private inputBuffer: { seq: number; input: PlayerInput }[] = [];
   private abortController = new AbortController();
+  private markerTracker: MarkerTracker | null = null;
+  private arMode = false;
+  private savedBackground: THREE.Color | THREE.Texture | null = null;
+  private savedFogNear = 15;
+  private savedFogFar = 35;
 
   onTick: ((state: GameStateSnapshot) => void) | null = null;
   onGameOver: ((winnerId: string | null) => void) | null = null;
@@ -40,7 +46,7 @@ export class Engine {
   constructor(canvas: HTMLCanvasElement, config: GameConfig = DEFAULT_CONFIG) {
     this.config = config;
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(window.devicePixelRatio);
     this.renderer.shadowMap.enabled = true;
@@ -273,6 +279,49 @@ export class Engine {
     }
   }
 
+  /** Enable AR mode: transparent background, camera feed behind canvas. */
+  enableAR(_arManager: unknown, tracker: MarkerTracker): void {
+    this.markerTracker = tracker;
+    this.arMode = true;
+
+    // Save current background
+    this.savedBackground = this.scene.background as THREE.Color | null;
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.savedFogNear = this.scene.fog.near;
+      this.savedFogFar = this.scene.fog.far;
+    }
+
+    // Transparent renderer
+    this.renderer.setClearColor(0x000000, 0);
+    this.scene.background = null;
+    // Push fog out so arena is always visible
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.near = 100;
+      this.scene.fog.far = 200;
+    }
+  }
+
+  /** Disable AR mode and restore normal rendering. */
+  disableAR(): void {
+    this.arMode = false;
+    this.markerTracker = null;
+
+    // Restore background
+    this.scene.background = this.savedBackground ?? new THREE.Color(0x0d1117);
+    this.renderer.setClearColor(0x000000, 1);
+    if (this.scene.fog instanceof THREE.Fog) {
+      this.scene.fog.near = this.savedFogNear;
+      this.scene.fog.far = this.savedFogFar;
+    }
+
+    // Reset arena transform
+    this.arena.mesh.scale.setScalar(1);
+    this.arena.mesh.position.set(0, 0, 0);
+    for (const ball of this.ballMeshes.values()) {
+      ball.mesh.scale.setScalar(1);
+    }
+  }
+
   private loop = (now: number): void => {
     if (this.phase !== 'playing') return;
     this.animFrameId = requestAnimationFrame(this.loop);
@@ -495,6 +544,41 @@ export class Engine {
   }
 
   private updateCamera(): void {
+    if (this.arMode && this.markerTracker?.detected) {
+      const t = this.markerTracker.getTransform();
+      // In AR mode the camera sits above and looks down at the anchor point.
+      // Device orientation offsets are folded into the transform rotation.
+      const basePos = new THREE.Vector3(
+        t.position.x,
+        8 * t.scale,
+        t.position.z + 6 * t.scale,
+      );
+      this.camera.position.lerp(basePos, 0.1);
+
+      const lookTarget = t.position.clone();
+      this.camera.lookAt(lookTarget);
+
+      // Apply device orientation rotation on top
+      if (t.rotation.x !== 0 || t.rotation.y !== 0) {
+        this.camera.rotateX(t.rotation.x);
+        this.camera.rotateY(t.rotation.y);
+      }
+
+      // Scale arena group
+      this.arena.mesh.scale.setScalar(t.scale);
+      this.arena.mesh.position.copy(t.position);
+
+      // Move balls accordingly
+      for (const ballState of this.state.balls) {
+        const ball = this.ballMeshes.get(ballState.id);
+        if (ball) {
+          ball.mesh.scale.setScalar(t.scale);
+        }
+      }
+      return;
+    }
+
+    // Normal (non-AR) camera
     if (!this.localPlayerId) return;
     const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
     if (!localBall || localBall.eliminated) return;

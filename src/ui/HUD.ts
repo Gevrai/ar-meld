@@ -2,8 +2,10 @@ export class HUD {
   container: HTMLDivElement;
   private infoEl!: HTMLDivElement;
   private backBtn!: HTMLButtonElement;
+  private arBtn!: HTMLButtonElement;
 
   onLeave: (() => void) | null = null;
+  onToggleAR: (() => void) | null = null;
 
   constructor() {
     this.container = document.createElement('div');
@@ -32,11 +34,19 @@ export class HUD {
     this.container.innerHTML = `
       <button class="hud-back">✕</button>
       <div class="hud-info">0:00  ·  0/0 alive</div>
+      <button class="hud-ar" title="Toggle AR Mode">📷</button>
     `;
     this.backBtn = this.container.querySelector('.hud-back') as HTMLButtonElement;
     this.infoEl = this.container.querySelector('.hud-info') as HTMLDivElement;
+    this.arBtn = this.container.querySelector('.hud-ar') as HTMLButtonElement;
 
     this.backBtn.addEventListener('click', () => this.onLeave?.());
+    this.arBtn.addEventListener('click', () => this.onToggleAR?.());
+  }
+
+  setARActive(active: boolean): void {
+    this.arBtn.textContent = active ? '🚫📷' : '📷';
+    this.arBtn.title = active ? 'Disable AR Mode' : 'Enable AR Mode';
   }
 
   private injectStyles(): void {
@@ -64,6 +74,14 @@ export class HUD {
         background: rgba(0,0,0,0.35); padding: 6px 14px;
         border-radius: 20px;
       }
+      .hud-ar {
+        pointer-events: auto; margin-left: auto;
+        height: 36px; padding: 0 14px; border-radius: 18px;
+        border: none; background: rgba(255,255,255,0.15);
+        color: #fff; font-size: 16px; cursor: pointer;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .hud-ar:active { background: rgba(255,255,255,0.3); }
     `;
     document.head.appendChild(style);
   }

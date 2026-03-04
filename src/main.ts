@@ -5,6 +5,8 @@ import { Lobby } from './ui/Lobby.js';
 import { HUD } from './ui/HUD.js';
 import { Host } from './network/Host.js';
 import { Client } from './network/Client.js';
+import { ARManager } from './ar/ARManager.js';
+import { MarkerTracker } from './ar/MarkerTracker.js';
 import type { PlayerInfo } from './network/Protocol.js';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -19,6 +21,8 @@ let hudInterval: ReturnType<typeof setInterval> | null = null;
 const menu = new Menu();
 const lobby = new Lobby();
 const hud = new HUD();
+const arManager = new ARManager();
+const markerTracker = new MarkerTracker();
 
 uiRoot.appendChild(menu.container);
 uiRoot.appendChild(lobby.container);
@@ -29,6 +33,7 @@ uiRoot.appendChild(hud.container);
 /* ------------------------------------------------------------------ */
 
 function cleanup(): void {
+  disableAR();
   engine?.destroy();
   engine = null;
   controls?.destroy();
@@ -41,6 +46,7 @@ function cleanup(): void {
   if (hudInterval) { clearInterval(hudInterval); hudInterval = null; }
   // Remove any lingering overlays
   document.querySelectorAll('.game-end-overlay').forEach(el => el.remove());
+  document.querySelectorAll('.ar-instruction-overlay').forEach(el => el.remove());
 }
 
 function showMenu(): void {
@@ -62,6 +68,8 @@ function setupControls(): void {
 
 function startHudUpdates(): void {
   hud.show();
+  hud.setARActive(arManager.isActive());
+  hud.onToggleAR = () => { void toggleAR(); };
   hudInterval = setInterval(() => {
     if (!engine) return;
     const s = engine.getState();
@@ -256,6 +264,97 @@ menu.onJoinGame = async (playerName: string, code: string) => {
     menu.showError(`Failed to join: ${err instanceof Error ? err.message : String(err)}`);
   }
 };
+
+/* ------------------------------------------------------------------ */
+/*  AR Mode                                                           */
+/* ------------------------------------------------------------------ */
+
+let arTapHandler: ((e: PointerEvent) => void) | null = null;
+
+async function toggleAR(): Promise<void> {
+  if (arManager.isActive()) {
+    disableAR();
+    return;
+  }
+
+  const ok = await arManager.startAR();
+  if (!ok) {
+    showARError('Camera permission denied. AR requires HTTPS or localhost.');
+    return;
+  }
+
+  // Start device orientation tracking (best-effort)
+  await markerTracker.startOrientationTracking();
+
+  // Enable AR rendering on the engine
+  engine?.enableAR(arManager, markerTracker);
+  hud.setARActive(true);
+
+  // Show instruction overlay
+  showARInstruction();
+}
+
+function disableAR(): void {
+  if (!arManager.isActive()) return;
+
+  markerTracker.stopOrientationTracking();
+  markerTracker.clearAnchor();
+  arManager.stopAR();
+  engine?.disableAR();
+  hud.setARActive(false);
+
+  if (arTapHandler) {
+    window.removeEventListener('pointerdown', arTapHandler);
+    arTapHandler = null;
+  }
+  document.querySelectorAll('.ar-instruction-overlay').forEach(el => el.remove());
+}
+
+function showARInstruction(): void {
+  document.querySelectorAll('.ar-instruction-overlay').forEach(el => el.remove());
+
+  const overlay = document.createElement('div');
+  overlay.className = 'ar-instruction-overlay';
+  overlay.style.cssText =
+    'position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:160;' +
+    'background:rgba(0,0,0,0.7);color:#fff;padding:12px 24px;border-radius:14px;' +
+    'font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:15px;' +
+    'pointer-events:none;text-align:center;max-width:320px;' +
+    'animation:arFadeIn 0.3s ease;';
+  overlay.textContent = 'Tap anywhere to place the arena on a surface';
+  document.body.appendChild(overlay);
+
+  // Inject keyframe if needed
+  if (!document.getElementById('ar-anim-styles')) {
+    const s = document.createElement('style');
+    s.id = 'ar-anim-styles';
+    s.textContent = '@keyframes arFadeIn{from{opacity:0;transform:translateX(-50%) translateY(10px)}to{opacity:1;transform:translateX(-50%) translateY(0)}}';
+    document.head.appendChild(s);
+  }
+
+  arTapHandler = (e: PointerEvent) => {
+    if (!arManager.isActive()) return;
+    const nx = e.clientX / window.innerWidth;
+    const ny = e.clientY / window.innerHeight;
+    markerTracker.onTap(nx, ny);
+    overlay.textContent = 'Arena placed! Tap again to reposition.';
+    setTimeout(() => overlay.remove(), 2000);
+  };
+  window.addEventListener('pointerdown', arTapHandler);
+}
+
+function showARError(msg: string): void {
+  const overlay = document.createElement('div');
+  overlay.className = 'ar-instruction-overlay';
+  overlay.style.cssText =
+    'position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:160;' +
+    'background:rgba(200,30,30,0.85);color:#fff;padding:12px 24px;border-radius:14px;' +
+    'font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:14px;' +
+    'text-align:center;max-width:320px;';
+  overlay.textContent = msg;
+  document.body.appendChild(overlay);
+  setTimeout(() => overlay.remove(), 4000);
+}
 
 /* ------------------------------------------------------------------ */
 /*  Bootstrap                                                         */
