@@ -5,6 +5,7 @@ import { simulateTick } from './Physics.js';
 import { Arena } from './Arena.js';
 import { Ball } from './Ball.js';
 import { Bot } from './Bot.js';
+import type { Controls } from '../ui/Controls.js';
 
 export type GamePhase = 'waiting' | 'playing' | 'gameover';
 
@@ -21,12 +22,19 @@ export class Engine {
   private localPlayerId: string | null = null;
   private localInput: PlayerInput = { dx: 0, dy: 0, jump: false, boost: false, seq: 0 };
   private keysDown: Set<string> = new Set();
+  private controls: Controls | null = null;
   private accumulator = 0;
   private lastTime = 0;
   private phase: GamePhase = 'waiting';
   private animFrameId = 0;
+  private authoritative = true;
+  private remoteInputs: Map<string, PlayerInput> = new Map();
+  private targetState: GameStateSnapshot | null = null;
+  private abortController = new AbortController();
 
   onTick: ((state: GameStateSnapshot) => void) | null = null;
+  onGameOver: ((winnerId: string | null) => void) | null = null;
+  onLocalInput: ((input: PlayerInput) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement, config: GameConfig = DEFAULT_CONFIG) {
     this.config = config;
@@ -66,13 +74,43 @@ export class Engine {
     this.state = { balls: [], tick: 0, timestamp: Date.now() };
 
     // Input listeners
-    window.addEventListener('keydown', (e) => this.keysDown.add(e.code));
-    window.addEventListener('keyup', (e) => this.keysDown.delete(e.code));
+    const signal = this.abortController.signal;
+    window.addEventListener('keydown', (e) => this.keysDown.add(e.code), { signal });
+    window.addEventListener('keyup', (e) => this.keysDown.delete(e.code), { signal });
     window.addEventListener('resize', () => {
       this.camera.aspect = window.innerWidth / window.innerHeight;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(window.innerWidth, window.innerHeight);
-    });
+    }, { signal });
+  }
+
+  setControls(controls: Controls): void {
+    this.controls = controls;
+  }
+
+  setAuthoritative(auth: boolean): void {
+    this.authoritative = auth;
+  }
+
+  setRemoteInput(id: string, input: PlayerInput): void {
+    const existing = this.remoteInputs.get(id);
+    if (existing) {
+      if (input.jump) existing.jump = true;
+      if (input.boost) existing.boost = true;
+      existing.dx = input.dx;
+      existing.dy = input.dy;
+      existing.seq = input.seq;
+    } else {
+      this.remoteInputs.set(id, { ...input });
+    }
+  }
+
+  getLocalInput(): PlayerInput {
+    return { ...this.localInput };
+  }
+
+  getLocalPlayerId(): string | null {
+    return this.localPlayerId;
   }
 
   addBall(id: string, color: string, x: number, z: number, isLocal = false): void {
@@ -104,7 +142,22 @@ export class Engine {
   }
 
   applyState(snapshot: GameStateSnapshot): void {
-    this.state = snapshot;
+    if (this.authoritative) {
+      this.state = snapshot;
+    } else {
+      if (!this.targetState) {
+        this.state = {
+          balls: snapshot.balls.map(b => ({
+            ...b,
+            position: { ...b.position },
+            velocity: { ...b.velocity },
+          })),
+          tick: snapshot.tick,
+          timestamp: snapshot.timestamp,
+        };
+      }
+      this.targetState = snapshot;
+    }
     this.updateMeshes();
   }
 
@@ -118,7 +171,21 @@ export class Engine {
     this.phase = 'gameover';
     if (this.animFrameId) {
       cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = 0;
     }
+  }
+
+  destroy(): void {
+    this.stop();
+    this.abortController.abort();
+    this.controls = null;
+    this.ballMeshes.clear();
+    this.bots = [];
+    this.remoteInputs.clear();
+    while (this.scene.children.length > 0) {
+      this.scene.remove(this.scene.children[0]);
+    }
+    this.renderer.dispose();
   }
 
   getPhase(): GamePhase {
@@ -142,28 +209,45 @@ export class Engine {
 
     const delta = Math.min((now - this.lastTime) / 1000, 0.1);
     this.lastTime = now;
-    this.accumulator += delta;
 
-    const tickDt = 1 / this.config.tickRate;
+    if (this.authoritative) {
+      this.accumulator += delta;
+      const tickDt = 1 / this.config.tickRate;
 
-    while (this.accumulator >= tickDt) {
-      this.tick();
-      this.accumulator -= tickDt;
+      while (this.accumulator >= tickDt) {
+        this.tick();
+        this.accumulator -= tickDt;
+      }
+    } else {
+      this.updateLocalInput();
+      if (this.onLocalInput) {
+        this.onLocalInput({ ...this.localInput });
+        this.localInput.jump = false;
+        this.localInput.boost = false;
+        this.localInput.seq++;
+      }
+      this.interpolateState();
     }
 
     this.updateMeshes();
     this.updateCamera();
     this.renderer.render(this.scene, this.camera);
 
-    // Check win condition
-    const alive = this.state.balls.filter(b => !b.eliminated);
-    if (alive.length <= 1 && this.state.balls.length > 1) {
-      this.phase = 'gameover';
-      const winner = alive[0];
-      if (winner) {
-        this.showEndMessage(winner.id === this.localPlayerId ? 'You Win!' : `${winner.id} Wins!`);
-      } else {
-        this.showEndMessage('Draw!');
+    if (this.authoritative) {
+      const alive = this.state.balls.filter(b => !b.eliminated);
+      if (alive.length <= 1 && this.state.balls.length > 1) {
+        this.phase = 'gameover';
+        const winnerId = alive.length === 1 ? alive[0].id : null;
+        if (this.onGameOver) {
+          this.onGameOver(winnerId);
+        } else {
+          const winner = alive[0];
+          if (winner) {
+            this.showEndMessage(winner.id === this.localPlayerId ? 'You Win!' : `${winner.id} Wins!`);
+          } else {
+            this.showEndMessage('Draw!');
+          }
+        }
       }
     }
   };
@@ -178,6 +262,11 @@ export class Engine {
       inputs.set(this.localPlayerId, { ...this.localInput });
     }
 
+    // Remote player inputs
+    for (const [id, input] of this.remoteInputs) {
+      inputs.set(id, { ...input });
+    }
+
     // Bot inputs
     for (const bot of this.bots) {
       const botBall = this.state.balls.find(b => b.id === bot.id);
@@ -188,6 +277,14 @@ export class Engine {
 
     this.state = simulateTick(this.state, inputs, this.config);
 
+    // Trigger boost cooldown visual on touch controls
+    if (this.controls && this.localPlayerId && this.localInput.boost) {
+      const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
+      if (localBall && localBall.boostCooldown > 0) {
+        this.controls.triggerBoostCooldown();
+      }
+    }
+
     if (this.onTick) {
       this.onTick(this.state);
     }
@@ -196,6 +293,12 @@ export class Engine {
     this.localInput.jump = false;
     this.localInput.boost = false;
     this.localInput.seq++;
+
+    // Reset one-shot remote inputs
+    for (const input of this.remoteInputs.values()) {
+      input.jump = false;
+      input.boost = false;
+    }
   }
 
   private updateLocalInput(): void {
@@ -226,6 +329,37 @@ export class Engine {
       this.keysDown.delete('ShiftLeft');
       this.keysDown.delete('ShiftRight');
     }
+
+    // Merge touch controls input
+    if (this.controls) {
+      const touch = this.controls.getInput();
+      // If joystick is active, prefer it; otherwise keep keyboard
+      if (Math.abs(touch.dx) > 0.01 || Math.abs(touch.dy) > 0.01) {
+        this.localInput.dx = touch.dx;
+        this.localInput.dy = touch.dy;
+      }
+      if (touch.jump) this.localInput.jump = true;
+      if (touch.boost) this.localInput.boost = true;
+    }
+  }
+
+  private interpolateState(): void {
+    if (!this.targetState) return;
+    for (const target of this.targetState.balls) {
+      const current = this.state.balls.find(b => b.id === target.id);
+      if (current) {
+        const t = 0.3;
+        current.position.x += (target.position.x - current.position.x) * t;
+        current.position.y += (target.position.y - current.position.y) * t;
+        current.position.z += (target.position.z - current.position.z) * t;
+        current.velocity = { ...target.velocity };
+        current.eliminated = target.eliminated;
+        current.grounded = target.grounded;
+        current.boostCooldown = target.boostCooldown;
+      }
+    }
+    this.state.tick = this.targetState.tick;
+    this.state.timestamp = this.targetState.timestamp;
   }
 
   private updateMeshes(): void {
