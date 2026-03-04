@@ -1,0 +1,268 @@
+import * as THREE from 'three';
+import type { GameConfig, GameStateSnapshot, PlayerInput, BallState } from './GameState.js';
+import { DEFAULT_CONFIG } from './GameState.js';
+import { simulateTick } from './Physics.js';
+import { Arena } from './Arena.js';
+import { Ball } from './Ball.js';
+import { Bot } from './Bot.js';
+
+export type GamePhase = 'waiting' | 'playing' | 'gameover';
+
+export class Engine {
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  renderer: THREE.WebGLRenderer;
+  config: GameConfig;
+
+  private arena: Arena;
+  private ballMeshes: Map<string, Ball> = new Map();
+  private bots: Bot[] = [];
+  private state: GameStateSnapshot;
+  private localPlayerId: string | null = null;
+  private localInput: PlayerInput = { dx: 0, dy: 0, jump: false, boost: false, seq: 0 };
+  private keysDown: Set<string> = new Set();
+  private accumulator = 0;
+  private lastTime = 0;
+  private phase: GamePhase = 'waiting';
+  private animFrameId = 0;
+
+  onTick: ((state: GameStateSnapshot) => void) | null = null;
+
+  constructor(canvas: HTMLCanvasElement, config: GameConfig = DEFAULT_CONFIG) {
+    this.config = config;
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.shadowMap.enabled = true;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0d1117);
+    this.scene.fog = new THREE.Fog(0x0d1117, 15, 35);
+
+    this.camera = new THREE.PerspectiveCamera(
+      55,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100,
+    );
+    this.camera.position.set(0, 10, 10);
+    this.camera.lookAt(0, 0, 0);
+
+    // Lighting
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(5, 15, 7);
+    dirLight.castShadow = true;
+    this.scene.add(dirLight);
+    this.scene.add(new THREE.AmbientLight(0x8899bb, 0.5));
+    const hemiLight = new THREE.HemisphereLight(0x6699ff, 0x334422, 0.4);
+    this.scene.add(hemiLight);
+
+    // Arena
+    this.arena = new Arena(config);
+    this.scene.add(this.arena.mesh);
+
+    // Initial empty state
+    this.state = { balls: [], tick: 0, timestamp: Date.now() };
+
+    // Input listeners
+    window.addEventListener('keydown', (e) => this.keysDown.add(e.code));
+    window.addEventListener('keyup', (e) => this.keysDown.delete(e.code));
+    window.addEventListener('resize', () => {
+      this.camera.aspect = window.innerWidth / window.innerHeight;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  }
+
+  addBall(id: string, color: string, x: number, z: number, isLocal = false): void {
+    const ballState: BallState = {
+      id,
+      position: { x, y: this.config.ballRadius + 0.15 + 0.5, z },
+      velocity: { x: 0, y: 0, z: 0 },
+      radius: this.config.ballRadius,
+      color,
+      grounded: false,
+      eliminated: false,
+      boostCooldown: 0,
+    };
+    this.state.balls.push(ballState);
+
+    const ballMesh = new Ball(color, this.config.ballRadius);
+    ballMesh.updateFromState(ballState);
+    this.scene.add(ballMesh.mesh);
+    this.ballMeshes.set(id, ballMesh);
+
+    if (isLocal) {
+      this.localPlayerId = id;
+    }
+  }
+
+  addBot(id: string, color: string, x: number, z: number): void {
+    this.addBall(id, color, x, z, false);
+    this.bots.push(new Bot(id));
+  }
+
+  applyState(snapshot: GameStateSnapshot): void {
+    this.state = snapshot;
+    this.updateMeshes();
+  }
+
+  start(): void {
+    this.phase = 'playing';
+    this.lastTime = performance.now();
+    this.loop(this.lastTime);
+  }
+
+  stop(): void {
+    this.phase = 'gameover';
+    if (this.animFrameId) {
+      cancelAnimationFrame(this.animFrameId);
+    }
+  }
+
+  getPhase(): GamePhase {
+    return this.phase;
+  }
+
+  getState(): GameStateSnapshot {
+    return this.state;
+  }
+
+  getWinner(): string | null {
+    const alive = this.state.balls.filter(b => !b.eliminated);
+    if (alive.length === 1) return alive[0].id;
+    if (alive.length === 0) return null;
+    return null;
+  }
+
+  private loop = (now: number): void => {
+    if (this.phase !== 'playing') return;
+    this.animFrameId = requestAnimationFrame(this.loop);
+
+    const delta = Math.min((now - this.lastTime) / 1000, 0.1);
+    this.lastTime = now;
+    this.accumulator += delta;
+
+    const tickDt = 1 / this.config.tickRate;
+
+    while (this.accumulator >= tickDt) {
+      this.tick();
+      this.accumulator -= tickDt;
+    }
+
+    this.updateMeshes();
+    this.updateCamera();
+    this.renderer.render(this.scene, this.camera);
+
+    // Check win condition
+    const alive = this.state.balls.filter(b => !b.eliminated);
+    if (alive.length <= 1 && this.state.balls.length > 1) {
+      this.phase = 'gameover';
+      const winner = alive[0];
+      if (winner) {
+        this.showEndMessage(winner.id === this.localPlayerId ? 'You Win!' : `${winner.id} Wins!`);
+      } else {
+        this.showEndMessage('Draw!');
+      }
+    }
+  };
+
+  private tick(): void {
+    this.updateLocalInput();
+
+    const inputs = new Map<string, PlayerInput>();
+
+    // Local player input
+    if (this.localPlayerId) {
+      inputs.set(this.localPlayerId, { ...this.localInput });
+    }
+
+    // Bot inputs
+    for (const bot of this.bots) {
+      const botBall = this.state.balls.find(b => b.id === bot.id);
+      if (botBall && !botBall.eliminated) {
+        inputs.set(bot.id, bot.generateInput(this.state));
+      }
+    }
+
+    this.state = simulateTick(this.state, inputs, this.config);
+
+    if (this.onTick) {
+      this.onTick(this.state);
+    }
+
+    // Reset one-shot inputs
+    this.localInput.jump = false;
+    this.localInput.boost = false;
+    this.localInput.seq++;
+  }
+
+  private updateLocalInput(): void {
+    let dx = 0;
+    let dy = 0;
+
+    if (this.keysDown.has('KeyW') || this.keysDown.has('ArrowUp')) dy = -1;
+    if (this.keysDown.has('KeyS') || this.keysDown.has('ArrowDown')) dy = 1;
+    if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) dx = -1;
+    if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) dx = 1;
+
+    // Normalize diagonal
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len > 1) {
+      dx /= len;
+      dy /= len;
+    }
+
+    this.localInput.dx = dx;
+    this.localInput.dy = dy;
+
+    if (this.keysDown.has('Space')) {
+      this.localInput.jump = true;
+      this.keysDown.delete('Space');
+    }
+    if (this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight')) {
+      this.localInput.boost = true;
+      this.keysDown.delete('ShiftLeft');
+      this.keysDown.delete('ShiftRight');
+    }
+  }
+
+  private updateMeshes(): void {
+    for (const ballState of this.state.balls) {
+      const ball = this.ballMeshes.get(ballState.id);
+      if (ball) {
+        ball.updateFromState(ballState);
+      }
+    }
+  }
+
+  private updateCamera(): void {
+    if (!this.localPlayerId) return;
+    const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
+    if (!localBall || localBall.eliminated) return;
+
+    const targetX = localBall.position.x * 0.5;
+    const targetZ = localBall.position.z * 0.5;
+
+    // Smooth camera follow
+    const camTarget = new THREE.Vector3(targetX, 0, targetZ);
+    const camPos = new THREE.Vector3(targetX, 10, targetZ + 10);
+
+    this.camera.position.lerp(camPos, 0.05);
+    const lookTarget = new THREE.Vector3();
+    lookTarget.copy(this.camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(10).add(this.camera.position));
+    lookTarget.lerp(camTarget, 0.08);
+    this.camera.lookAt(camTarget);
+  }
+
+  private showEndMessage(text: string): void {
+    const div = document.createElement('div');
+    div.style.cssText =
+      'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);' +
+      'font-size:48px;color:white;font-family:sans-serif;text-shadow:0 0 20px rgba(0,255,170,0.8);' +
+      'z-index:100;pointer-events:none;';
+    div.textContent = text;
+    document.body.appendChild(div);
+  }
+}
