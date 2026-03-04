@@ -33,6 +33,7 @@ function cleanup(): void {
   engine = null;
   controls?.destroy();
   controls = null;
+  document.getElementById('controls-root')?.remove();
   host?.destroy();
   host = null;
   client?.destroy();
@@ -183,6 +184,7 @@ function startHostedGame(): void {
   };
 
   host.onRemoteInput = (id, input) => engine?.setRemoteInput(id, input);
+  host.onPlayerDisconnected = (id) => engine?.eliminatePlayer(id);
 
   engine.onGameOver = (winnerId) => {
     host?.broadcastGameOver(winnerId);
@@ -231,7 +233,7 @@ menu.onJoinGame = async (playerName: string, code: string) => {
       hud.onLeave = () => showMenu();
       engine.start();
 
-      client!.onStateUpdate = (state) => engine?.applyState(state);
+      client!.onStateUpdate = (state, inputAck) => engine?.applyState(state, inputAck);
 
       client!.onGameOver = (winnerId) => {
         engine?.stop();

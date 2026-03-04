@@ -18,7 +18,7 @@ export class Client {
 
   onLobbyUpdate: ((players: PlayerInfo[]) => void) | null = null;
   onGameStart: ((config: GameConfig, state: GameStateSnapshot, players: PlayerInfo[]) => void) | null = null;
-  onStateUpdate: ((state: GameStateSnapshot) => void) | null = null;
+  onStateUpdate: ((state: GameStateSnapshot, inputAck: Record<string, number>) => void) | null = null;
   onGameOver: ((winnerId: string | null) => void) | null = null;
   onPlayerLeft: ((playerId: string) => void) | null = null;
   onDisconnected: (() => void) | null = null;
@@ -68,7 +68,7 @@ export class Client {
           }
           case 'state-update': {
             const p = msg.payload as StateUpdatePayload;
-            this.onStateUpdate?.(p.state);
+            this.onStateUpdate?.(p.state, p.inputAck);
             break;
           }
           case 'game-over': {

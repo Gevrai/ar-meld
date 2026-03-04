@@ -30,6 +30,7 @@ export class Engine {
   private authoritative = true;
   private remoteInputs: Map<string, PlayerInput> = new Map();
   private targetState: GameStateSnapshot | null = null;
+  private inputBuffer: { seq: number; input: PlayerInput }[] = [];
   private abortController = new AbortController();
 
   onTick: ((state: GameStateSnapshot) => void) | null = null;
@@ -141,23 +142,82 @@ export class Engine {
     this.bots.push(new Bot(id));
   }
 
-  applyState(snapshot: GameStateSnapshot): void {
+  applyState(snapshot: GameStateSnapshot, inputAck?: Record<string, number>): void {
     if (this.authoritative) {
       this.state = snapshot;
-    } else {
-      if (!this.targetState) {
-        this.state = {
-          balls: snapshot.balls.map(b => ({
-            ...b,
-            position: { ...b.position },
-            velocity: { ...b.velocity },
-          })),
-          tick: snapshot.tick,
-          timestamp: snapshot.timestamp,
-        };
-      }
-      this.targetState = snapshot;
+      this.updateMeshes();
+      return;
     }
+
+    const localId = this.localPlayerId;
+
+    // Handle input acknowledgment
+    if (inputAck && localId && localId in inputAck) {
+      const ackedSeq = inputAck[localId];
+      this.inputBuffer = this.inputBuffer.filter(e => e.seq > ackedSeq);
+    }
+
+    // First state: initialize local state
+    if (!this.targetState) {
+      this.state = {
+        balls: snapshot.balls.map(b => ({
+          ...b,
+          position: { ...b.position },
+          velocity: { ...b.velocity },
+        })),
+        tick: snapshot.tick,
+        timestamp: snapshot.timestamp,
+      };
+      this.targetState = snapshot;
+      this.updateMeshes();
+      return;
+    }
+
+    // Reconcile local player, update remote targets
+    for (const serverBall of snapshot.balls) {
+      const localBall = this.state.balls.find(b => b.id === serverBall.id);
+      if (!localBall) continue;
+
+      if (serverBall.id === localId) {
+        // Server reconciliation: start from authoritative state
+        localBall.position = { ...serverBall.position };
+        localBall.velocity = { ...serverBall.velocity };
+        localBall.grounded = serverBall.grounded;
+        localBall.eliminated = serverBall.eliminated;
+        localBall.boostCooldown = serverBall.boostCooldown;
+
+        // Re-apply unacknowledged inputs
+        if (!localBall.eliminated) {
+          for (const entry of this.inputBuffer) {
+            const tempState: GameStateSnapshot = {
+              balls: [{
+                ...localBall,
+                position: { ...localBall.position },
+                velocity: { ...localBall.velocity },
+              }],
+              tick: 0,
+              timestamp: 0,
+            };
+            const inputs = new Map<string, PlayerInput>();
+            inputs.set(localId, entry.input);
+            const result = simulateTick(tempState, inputs, this.config);
+            const predicted = result.balls[0];
+            localBall.position = predicted.position;
+            localBall.velocity = predicted.velocity;
+            localBall.grounded = predicted.grounded;
+            localBall.boostCooldown = predicted.boostCooldown;
+            localBall.eliminated = predicted.eliminated;
+          }
+        }
+      } else {
+        // Remote players: update via targetState interpolation
+        localBall.eliminated = serverBall.eliminated;
+      }
+    }
+
+    this.targetState = snapshot;
+    this.state.tick = snapshot.tick;
+    this.state.timestamp = snapshot.timestamp;
     this.updateMeshes();
   }
 
@@ -182,6 +242,8 @@ export class Engine {
     this.ballMeshes.clear();
     this.bots = [];
     this.remoteInputs.clear();
+    this.inputBuffer = [];
+    this.targetState = null;
     while (this.scene.children.length > 0) {
       this.scene.remove(this.scene.children[0]);
     }
@@ -203,6 +265,14 @@ export class Engine {
     return null;
   }
 
+  eliminatePlayer(id: string): void {
+    const ball = this.state.balls.find(b => b.id === id);
+    if (ball) {
+      ball.eliminated = true;
+      ball.velocity = { x: 0, y: 0, z: 0 };
+    }
+  }
+
   private loop = (now: number): void => {
     if (this.phase !== 'playing') return;
     this.animFrameId = requestAnimationFrame(this.loop);
@@ -219,14 +289,13 @@ export class Engine {
         this.accumulator -= tickDt;
       }
     } else {
-      this.updateLocalInput();
-      if (this.onLocalInput) {
-        this.onLocalInput({ ...this.localInput });
-        this.localInput.jump = false;
-        this.localInput.boost = false;
-        this.localInput.seq++;
+      this.accumulator += delta;
+      const tickDt = 1 / this.config.tickRate;
+      while (this.accumulator >= tickDt) {
+        this.clientTick();
+        this.accumulator -= tickDt;
       }
-      this.interpolateState();
+      this.interpolateRemotePlayers();
     }
 
     this.updateMeshes();
@@ -301,6 +370,62 @@ export class Engine {
     }
   }
 
+  private clientTick(): void {
+    this.updateLocalInput();
+    const input: PlayerInput = {
+      dx: this.localInput.dx,
+      dy: this.localInput.dy,
+      jump: this.localInput.jump,
+      boost: this.localInput.boost,
+      seq: this.localInput.seq,
+    };
+
+    this.inputBuffer.push({ seq: input.seq, input: { ...input } });
+    if (this.onLocalInput) {
+      this.onLocalInput(input);
+    }
+
+    // Predict local player only
+    if (this.localPlayerId) {
+      const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
+      if (localBall && !localBall.eliminated) {
+        const tempState: GameStateSnapshot = {
+          balls: [{
+            ...localBall,
+            position: { ...localBall.position },
+            velocity: { ...localBall.velocity },
+          }],
+          tick: this.state.tick,
+          timestamp: this.state.timestamp,
+        };
+        const inputs = new Map<string, PlayerInput>();
+        inputs.set(this.localPlayerId, input);
+        const result = simulateTick(tempState, inputs, this.config);
+        const predicted = result.balls[0];
+        localBall.position = predicted.position;
+        localBall.velocity = predicted.velocity;
+        localBall.grounded = predicted.grounded;
+        localBall.boostCooldown = predicted.boostCooldown;
+        localBall.eliminated = predicted.eliminated;
+      }
+    }
+
+    if (this.controls && this.localPlayerId && input.boost) {
+      const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
+      if (localBall && localBall.boostCooldown > 0) {
+        this.controls.triggerBoostCooldown();
+      }
+    }
+
+    this.localInput.jump = false;
+    this.localInput.boost = false;
+    this.localInput.seq++;
+
+    if (this.inputBuffer.length > 120) {
+      this.inputBuffer.splice(0, this.inputBuffer.length - 120);
+    }
+  }
+
   private updateLocalInput(): void {
     let dx = 0;
     let dy = 0;
@@ -343,9 +468,10 @@ export class Engine {
     }
   }
 
-  private interpolateState(): void {
+  private interpolateRemotePlayers(): void {
     if (!this.targetState) return;
     for (const target of this.targetState.balls) {
+      if (target.id === this.localPlayerId) continue;
       const current = this.state.balls.find(b => b.id === target.id);
       if (current) {
         const t = 0.3;
@@ -353,13 +479,10 @@ export class Engine {
         current.position.y += (target.position.y - current.position.y) * t;
         current.position.z += (target.position.z - current.position.z) * t;
         current.velocity = { ...target.velocity };
-        current.eliminated = target.eliminated;
         current.grounded = target.grounded;
         current.boostCooldown = target.boostCooldown;
       }
     }
-    this.state.tick = this.targetState.tick;
-    this.state.timestamp = this.targetState.timestamp;
   }
 
   private updateMeshes(): void {

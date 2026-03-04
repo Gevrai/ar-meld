@@ -32,6 +32,7 @@ export class Host {
 
   onLobbyUpdate: ((players: PlayerInfo[]) => void) | null = null;
   onRemoteInput: ((playerId: string, input: PlayerInput) => void) | null = null;
+  onPlayerDisconnected: ((playerId: string) => void) | null = null;
 
   constructor(playerName: string) {
     this.peerManager = new PeerManager();
@@ -127,6 +128,10 @@ export class Host {
     this.connectionMap.delete(playerId);
     this.peerToPlayer.delete(peerId);
     this.peerManager.removeConnection(peerId);
+
+    if (this.phase === 'playing') {
+      this.onPlayerDisconnected?.(playerId);
+    }
 
     this.peerManager.broadcast(createMessage('player-left', { playerId }));
     this.broadcastLobbyUpdate();
