@@ -48,7 +48,8 @@ export class Menu {
         <button class="menu-btn host-btn">📡 Host Game</button>
         <button class="menu-btn join-btn">🔗 Join Game</button>
         <div class="menu-code-section">
-          <input type="text" class="menu-code" placeholder="GAME CODE" maxlength="6" />
+          <input type="text" class="menu-code" placeholder="GAME CODE" maxlength="6"
+            autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" />
           <button class="menu-btn go-btn">Go!</button>
         </div>
       </div>

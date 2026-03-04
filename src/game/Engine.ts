@@ -38,10 +38,16 @@ export class Engine {
   private savedBackground: THREE.Color | THREE.Texture | null = null;
   private savedFogNear = 15;
   private savedFogFar = 35;
+  private eliminationOrder: { id: string; tick: number }[] = [];
+  private eliminatedSet: Set<string> = new Set();
+  private playerNames: Map<string, string> = new Map();
+  private shakeIntensity = 0;
 
   onTick: ((state: GameStateSnapshot) => void) | null = null;
   onGameOver: ((winnerId: string | null) => void) | null = null;
   onLocalInput: ((input: PlayerInput) => void) | null = null;
+  onBallCollision: ((intensity: number) => void) | null = null;
+  onBallEliminated: ((id: string) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement, config: GameConfig = DEFAULT_CONFIG) {
     this.config = config;
@@ -120,7 +126,7 @@ export class Engine {
     return this.localPlayerId;
   }
 
-  addBall(id: string, color: string, x: number, z: number, isLocal = false): void {
+  addBall(id: string, color: string, x: number, z: number, isLocal = false, name?: string): void {
     const ballState: BallState = {
       id,
       position: { x, y: this.config.ballRadius + 0.15 + 0.5, z },
@@ -133,18 +139,19 @@ export class Engine {
     };
     this.state.balls.push(ballState);
 
-    const ballMesh = new Ball(color, this.config.ballRadius);
+    const ballMesh = new Ball(color, this.config.ballRadius, name);
     ballMesh.updateFromState(ballState);
     this.scene.add(ballMesh.mesh);
     this.ballMeshes.set(id, ballMesh);
 
+    if (name) this.playerNames.set(id, name);
     if (isLocal) {
       this.localPlayerId = id;
     }
   }
 
-  addBot(id: string, color: string, x: number, z: number): void {
-    this.addBall(id, color, x, z, false);
+  addBot(id: string, color: string, x: number, z: number, name?: string): void {
+    this.addBall(id, color, x, z, false, name || id);
     this.bots.push(new Bot(id));
   }
 
@@ -224,6 +231,7 @@ export class Engine {
     this.targetState = snapshot;
     this.state.tick = snapshot.tick;
     this.state.timestamp = snapshot.timestamp;
+    this.checkNewEliminations();
     this.updateMeshes();
   }
 
@@ -250,6 +258,10 @@ export class Engine {
     this.remoteInputs.clear();
     this.inputBuffer = [];
     this.targetState = null;
+    this.eliminationOrder = [];
+    this.eliminatedSet.clear();
+    this.playerNames.clear();
+    this.shakeIntensity = 0;
     while (this.scene.children.length > 0) {
       this.scene.remove(this.scene.children[0]);
     }
@@ -277,6 +289,28 @@ export class Engine {
       ball.eliminated = true;
       ball.velocity = { x: 0, y: 0, z: 0 };
     }
+  }
+
+  renderOnce(): void {
+    this.updateMeshes();
+    if (this.localPlayerId) {
+      const localBall = this.state.balls.find(b => b.id === this.localPlayerId);
+      if (localBall) {
+        const tx = localBall.position.x * 0.5;
+        const tz = localBall.position.z * 0.5;
+        this.camera.position.set(tx, 10, tz + 10);
+        this.camera.lookAt(tx, 0, tz);
+      }
+    }
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  getEliminationOrder(): { id: string; tick: number }[] {
+    return [...this.eliminationOrder];
+  }
+
+  getPlayerNames(): Map<string, string> {
+    return new Map(this.playerNames);
   }
 
   /** Enable AR mode: transparent background, camera feed behind canvas. */
@@ -348,6 +382,7 @@ export class Engine {
     }
 
     this.updateMeshes();
+    this.arena.update(now * 0.001);
     this.updateCamera();
     this.renderer.render(this.scene, this.camera);
 
@@ -394,6 +429,8 @@ export class Engine {
     }
 
     this.state = simulateTick(this.state, inputs, this.config);
+    this.detectCollisions();
+    this.checkNewEliminations();
 
     // Trigger boost cooldown visual on touch controls
     if (this.controls && this.localPlayerId && this.localInput.boost) {
@@ -595,6 +632,46 @@ export class Engine {
     lookTarget.copy(this.camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(10).add(this.camera.position));
     lookTarget.lerp(camTarget, 0.08);
     this.camera.lookAt(camTarget);
+
+    // Camera shake
+    if (this.shakeIntensity > 0.001) {
+      this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * 2;
+      this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity * 2;
+      this.shakeIntensity *= 0.88;
+    }
+  }
+
+  private detectCollisions(): void {
+    for (let i = 0; i < this.state.balls.length; i++) {
+      for (let j = i + 1; j < this.state.balls.length; j++) {
+        const a = this.state.balls[i];
+        const b = this.state.balls[j];
+        if (a.eliminated || b.eliminated) continue;
+        const dx = b.position.x - a.position.x;
+        const dz = b.position.z - a.position.z;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        if (dist < (a.radius + b.radius) * 1.2) {
+          const rvx = a.velocity.x - b.velocity.x;
+          const rvz = a.velocity.z - b.velocity.z;
+          const relSpeed = Math.sqrt(rvx * rvx + rvz * rvz);
+          if (relSpeed > 4) {
+            const intensity = Math.min(1, relSpeed / 15);
+            this.shakeIntensity = Math.max(this.shakeIntensity, intensity * 0.12);
+            this.onBallCollision?.(intensity);
+          }
+        }
+      }
+    }
+  }
+
+  private checkNewEliminations(): void {
+    for (const ball of this.state.balls) {
+      if (ball.eliminated && !this.eliminatedSet.has(ball.id)) {
+        this.eliminatedSet.add(ball.id);
+        this.eliminationOrder.push({ id: ball.id, tick: this.state.tick });
+        this.onBallEliminated?.(ball.id);
+      }
+    }
   }
 
   private showEndMessage(text: string): void {

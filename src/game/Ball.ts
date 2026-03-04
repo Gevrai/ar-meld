@@ -6,10 +6,11 @@ export class Ball {
   private sphere: THREE.Mesh;
   private shadow: THREE.Mesh;
   private trail: THREE.Mesh;
+  private nameSprite: THREE.Sprite | null = null;
   private eliminated = false;
   private eliminationProgress = 0;
 
-  constructor(color: string, radius: number) {
+  constructor(color: string, radius: number, name?: string) {
     this.mesh = new THREE.Group();
 
     // Main ball
@@ -44,6 +45,58 @@ export class Ball {
     });
     this.trail = new THREE.Mesh(trailGeo, trailMat);
     this.mesh.add(this.trail);
+
+    if (name) {
+      this.createNameLabel(name, color, radius);
+    }
+  }
+
+  private createNameLabel(name: string, color: string, radius: number): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+
+    ctx.font = 'bold 22px sans-serif';
+    const textW = ctx.measureText(name.substring(0, 12)).width;
+    const pillW = Math.min(220, textW + 50);
+    const pillX = (256 - pillW) / 2;
+    const pillH = 34;
+    const pillY = 15;
+    const pillR = pillH / 2;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(pillX + pillR, pillY);
+    ctx.lineTo(pillX + pillW - pillR, pillY);
+    ctx.arc(pillX + pillW - pillR, pillY + pillR, pillR, -Math.PI / 2, Math.PI / 2);
+    ctx.lineTo(pillX + pillR, pillY + pillH);
+    ctx.arc(pillX + pillR, pillY + pillR, pillR, Math.PI / 2, -Math.PI / 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Color dot
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(pillX + 16, 32, 6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Name text
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(name.substring(0, 12), 128 + 6, 32);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    const mat = new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      depthTest: false,
+    });
+    this.nameSprite = new THREE.Sprite(mat);
+    this.nameSprite.scale.set(1.8, 0.45, 1);
+    this.nameSprite.position.y = radius + 0.5;
+    this.mesh.add(this.nameSprite);
   }
 
   updateFromState(state: BallState): void {
@@ -59,6 +112,9 @@ export class Ball {
       mat.opacity = 1 - this.eliminationProgress;
       const scale = 1 - this.eliminationProgress * 0.5;
       this.sphere.scale.set(scale, scale, scale);
+      if (this.nameSprite) {
+        (this.nameSprite.material as THREE.SpriteMaterial).opacity = 1 - this.eliminationProgress;
+      }
       if (this.eliminationProgress >= 1) {
         this.mesh.visible = false;
       }

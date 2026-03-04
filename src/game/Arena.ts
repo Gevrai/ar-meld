@@ -4,6 +4,7 @@ import type { GameConfig } from './GameState.js';
 export class Arena {
   mesh: THREE.Group;
   private radius: number;
+  private edgeMat: THREE.MeshStandardMaterial | null = null;
 
   constructor(config: GameConfig) {
     this.radius = config.arenaRadius;
@@ -47,6 +48,13 @@ export class Arena {
     edgeRing.rotation.x = -Math.PI / 2;
     edgeRing.position.y = 0.16;
     this.mesh.add(edgeRing);
+    this.edgeMat = edgeMat;
+  }
+
+  update(time: number): void {
+    if (this.edgeMat) {
+      this.edgeMat.emissiveIntensity = 0.6 + Math.sin(time * 2) * 0.25;
+    }
   }
 
   isInBounds(x: number, z: number): boolean {

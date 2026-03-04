@@ -7,7 +7,7 @@ import { Host } from './network/Host.js';
 import { Client } from './network/Client.js';
 import { ARManager } from './ar/ARManager.js';
 import { MarkerTracker } from './ar/MarkerTracker.js';
-import type { PlayerInfo } from './network/Protocol.js';
+import { SoundManager } from './ui/SoundManager.js';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
 const uiRoot = document.getElementById('ui-root')!;
@@ -23,6 +23,10 @@ const lobby = new Lobby();
 const hud = new HUD();
 const arManager = new ARManager();
 const markerTracker = new MarkerTracker();
+const soundManager = new SoundManager();
+
+let currentPlayers: { id: string; name: string; color: string }[] = [];
+let isSoloMode = false;
 
 uiRoot.appendChild(menu.container);
 uiRoot.appendChild(lobby.container);
@@ -44,9 +48,10 @@ function cleanup(): void {
   client?.destroy();
   client = null;
   if (hudInterval) { clearInterval(hudInterval); hudInterval = null; }
-  // Remove any lingering overlays
   document.querySelectorAll('.game-end-overlay').forEach(el => el.remove());
   document.querySelectorAll('.ar-instruction-overlay').forEach(el => el.remove());
+  document.querySelectorAll('.countdown-num').forEach(el => el.remove());
+  hud.hideConnectionStatus();
 }
 
 function showMenu(): void {
@@ -70,6 +75,10 @@ function startHudUpdates(): void {
   hud.show();
   hud.setARActive(arManager.isActive());
   hud.onToggleAR = () => { void toggleAR(); };
+  hud.onToggleMute = () => {
+    const muted = soundManager.toggleMute();
+    hud.setMuted(muted);
+  };
   hudInterval = setInterval(() => {
     if (!engine) return;
     const s = engine.getState();
@@ -78,60 +87,197 @@ function startHudUpdates(): void {
   }, 250);
 }
 
-function showEndScreen(message: string): void {
+function escHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function showCountdown(): Promise<void> {
+  if (!document.getElementById('countdown-styles')) {
+    const s = document.createElement('style');
+    s.id = 'countdown-styles';
+    s.textContent = `
+      @keyframes countPop {
+        0% { transform: translate(-50%,-50%) scale(0.3); opacity: 0; }
+        30% { transform: translate(-50%,-50%) scale(1.15); opacity: 1; }
+        70% { transform: translate(-50%,-50%) scale(1); opacity: 1; }
+        100% { transform: translate(-50%,-50%) scale(0.8); opacity: 0; }
+      }
+      .countdown-num {
+        position: fixed; top: 50%; left: 50%;
+        transform: translate(-50%,-50%);
+        font-size: 120px; font-weight: 900;
+        color: #fff; text-shadow: 0 0 40px rgba(0,255,170,0.8);
+        z-index: 250; pointer-events: none;
+        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        animation: countPop 0.75s ease forwards;
+      }
+    `;
+    document.head.appendChild(s);
+  }
+
+  return new Promise((resolve) => {
+    const steps = ['3', '2', '1', 'GO!'];
+    let i = 0;
+    const showNext = () => {
+      if (i >= steps.length) { resolve(); return; }
+      const el = document.createElement('div');
+      el.className = 'countdown-num';
+      el.textContent = steps[i];
+      if (steps[i] === 'GO!') {
+        el.style.color = '#00ffaa';
+        el.style.fontSize = '100px';
+        soundManager.playGo();
+      } else {
+        soundManager.playCountdownTick();
+      }
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 700);
+      i++;
+      setTimeout(showNext, 750);
+    };
+    showNext();
+  });
+}
+
+function showEndScreen(
+  winnerId: string | null,
+  players: { id: string; name: string; color: string }[],
+  eliminationOrder: { id: string; tick: number }[],
+): void {
   hud.hide();
+
+  const winner = players.find(p => p.id === winnerId);
+  const winnerName = winner ? winner.name : 'Nobody';
+  const winnerColor = winner ? winner.color : '#ffffff';
+
+  if (winnerId) soundManager.playWin();
+
+  // Build standings: winner first, then eliminated in reverse
+  const standings: { name: string; color: string; place: number }[] = [];
+  if (winner) standings.push({ name: winner.name, color: winner.color, place: 1 });
+  for (let i = eliminationOrder.length - 1; i >= 0; i--) {
+    const p = players.find(pl => pl.id === eliminationOrder[i].id);
+    if (p) standings.push({ name: p.name, color: p.color, place: standings.length + 1 });
+  }
+
+  const standingsHtml = standings.map(s =>
+    `<div style="display:flex;align-items:center;gap:10px;padding:8px 14px;
+      background:rgba(255,255,255,${s.place === 1 ? '0.12' : '0.05'});border-radius:10px;margin-bottom:4px;">
+      <span style="color:rgba(255,255,255,0.4);font-size:14px;width:24px;">#${s.place}</span>
+      <span style="width:14px;height:14px;border-radius:50%;background:${s.color};flex-shrink:0;"></span>
+      <span style="color:#fff;font-size:15px;">${escHtml(s.name)}</span>
+    </div>`,
+  ).join('');
+
+  if (!document.getElementById('end-screen-styles')) {
+    const s = document.createElement('style');
+    s.id = 'end-screen-styles';
+    s.textContent = `
+      @keyframes endFadeIn { from { opacity: 0; } to { opacity: 1; } }
+      @keyframes winnerPulse { 0%,100% { transform: scale(1); box-shadow: 0 0 20px currentColor; }
+        50% { transform: scale(1.4); box-shadow: 0 0 40px currentColor; } }
+      @keyframes winnerBounce { 0% { transform: scale(0.3); } 50% { transform: scale(1.15); } 100% { transform: scale(1); } }
+    `;
+    document.head.appendChild(s);
+  }
+
   const overlay = document.createElement('div');
   overlay.className = 'game-end-overlay';
   overlay.style.cssText =
     'position:fixed;inset:0;z-index:300;display:flex;flex-direction:column;' +
-    'align-items:center;justify-content:center;background:rgba(0,0,0,0.65);' +
-    'font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
+    'align-items:center;justify-content:center;background:rgba(0,0,0,0.7);' +
+    'font-family:-apple-system,BlinkMacSystemFont,sans-serif;' +
+    'animation:endFadeIn 0.4s ease;';
+
   overlay.innerHTML = `
-    <div style="font-size:44px;color:#fff;text-shadow:0 0 30px rgba(0,255,170,0.8);margin-bottom:28px;">
-      ${message}
+    <div style="width:22px;height:22px;border-radius:50%;background:${winnerColor};
+      margin-bottom:10px;color:${winnerColor};animation:winnerPulse 1.5s ease infinite;"></div>
+    <div style="font-size:48px;font-weight:900;margin-bottom:4px;animation:winnerBounce 0.6s ease;">
+      ${winnerId ? '🏆' : '🤝'}
     </div>
-    <button style="padding:16px 40px;border:none;border-radius:14px;font-size:18px;
-      font-weight:700;cursor:pointer;color:#fff;
-      background:linear-gradient(135deg,#2979ff,#1565c0);">
-      Back to Menu
-    </button>
+    <div style="font-size:26px;font-weight:700;color:${winnerColor};margin-bottom:6px;
+      text-shadow:0 0 20px ${winnerColor}55;">
+      ${winnerId ? escHtml(winnerName) + ' Wins!' : 'Draw!'}
+    </div>
+    <div style="font-size:13px;color:rgba(255,255,255,0.45);margin-bottom:16px;">Final Standings</div>
+    <div style="width:260px;margin-bottom:22px;">${standingsHtml}</div>
+    <div style="display:flex;flex-direction:column;gap:8px;width:220px;">
+      <button class="end-play-again" style="padding:14px;border:none;border-radius:12px;font-size:16px;
+        font-weight:700;cursor:pointer;color:#fff;
+        background:linear-gradient(135deg,#00c853,#009624);">
+        Play Again
+      </button>
+      <button class="end-back-menu" style="padding:12px;border:none;border-radius:12px;font-size:15px;
+        font-weight:600;cursor:pointer;color:#fff;background:rgba(255,255,255,0.12);">
+        Back to Menu
+      </button>
+    </div>
   `;
   document.body.appendChild(overlay);
-  overlay.querySelector('button')!.addEventListener('click', () => {
+
+  overlay.querySelector('.end-play-again')!.addEventListener('click', () => {
+    overlay.remove();
+    if (isSoloMode) {
+      cleanup();
+      void startSoloGame();
+    } else {
+      showMenu();
+    }
+  });
+
+  overlay.querySelector('.end-back-menu')!.addEventListener('click', () => {
     overlay.remove();
     showMenu();
   });
 }
 
-function findPlayerName(players: PlayerInfo[], id: string | null): string {
-  if (!id) return '???';
-  const p = players.find(pl => pl.id === id);
-  return p ? p.name : id;
+function wireEngineSounds(): void {
+  if (!engine) return;
+  engine.onBallCollision = (intensity) => soundManager.playCollision(intensity);
+  engine.onBallEliminated = () => soundManager.playElimination();
 }
 
 /* ------------------------------------------------------------------ */
 /*  Play Solo                                                         */
 /* ------------------------------------------------------------------ */
 
-menu.onPlaySolo = () => {
-  menu.hide();
+async function startSoloGame(): Promise<void> {
   canvas.style.display = 'block';
 
   engine = new Engine(canvas);
   setupControls();
 
-  engine.addBall('player', '#ff4466', 0, 3, true);
-  engine.addBot('bot-1', '#44aaff', -2.5, -2);
-  engine.addBot('bot-2', '#ffaa22', 2.5, -2);
-  engine.addBot('bot-3', '#aa44ff', 0, -3.5);
+  const playerName = localStorage.getItem('ballball-name') || 'You';
+  engine.addBall('player', '#ff4466', 0, 3, true, playerName);
+  engine.addBot('bot-1', '#44aaff', -2.5, -2, 'Bot 1');
+  engine.addBot('bot-2', '#ffaa22', 2.5, -2, 'Bot 2');
+  engine.addBot('bot-3', '#aa44ff', 0, -3.5, 'Bot 3');
+
+  currentPlayers = [
+    { id: 'player', name: playerName, color: '#ff4466' },
+    { id: 'bot-1', name: 'Bot 1', color: '#44aaff' },
+    { id: 'bot-2', name: 'Bot 2', color: '#ffaa22' },
+    { id: 'bot-3', name: 'Bot 3', color: '#aa44ff' },
+  ];
+  isSoloMode = true;
 
   engine.onGameOver = (winnerId) => {
-    showEndScreen(winnerId === 'player' ? 'You Win!' : winnerId ? `${winnerId} Wins!` : 'Draw!');
+    const elimOrder = engine?.getEliminationOrder() || [];
+    showEndScreen(winnerId, currentPlayers, elimOrder);
   };
 
+  wireEngineSounds();
   startHudUpdates();
   hud.onLeave = () => showMenu();
+
+  engine.renderOnce();
+  await showCountdown();
   engine.start();
+}
+
+menu.onPlaySolo = () => {
+  menu.hide();
+  void startSoloGame();
 };
 
 /* ------------------------------------------------------------------ */
@@ -152,7 +298,7 @@ menu.onHostGame = async (playerName: string) => {
       lobby.updatePlayers(host!.getPlayers());
     };
 
-    lobby.onStart = () => startHostedGame();
+    lobby.onStart = () => { void startHostedGame(); };
     lobby.onLeave = () => showMenu();
   } catch (err) {
     menu.show();
@@ -160,13 +306,16 @@ menu.onHostGame = async (playerName: string) => {
   }
 };
 
-function startHostedGame(): void {
+async function startHostedGame(): Promise<void> {
   if (!host) return;
 
   // Auto-fill with bots up to 4
   while (host.getPlayers().length < 4) host.addBot();
 
   const { config, initialState, players } = host.startGame();
+
+  currentPlayers = players.map(p => ({ id: p.id, name: p.name, color: p.color }));
+  isSoloMode = false;
 
   lobby.hide();
   canvas.style.display = 'block';
@@ -175,12 +324,14 @@ function startHostedGame(): void {
   setupControls();
 
   for (const bs of initialState.balls) {
+    const pInfo = players.find(p => p.id === bs.id);
+    const pName = pInfo?.name || bs.id;
     if (bs.id === host.getHostPlayerId()) {
-      engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z, true);
+      engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z, true, pName);
     } else if (host.isBot(bs.id)) {
-      engine.addBot(bs.id, bs.color, bs.position.x, bs.position.z);
+      engine.addBot(bs.id, bs.color, bs.position.x, bs.position.z, pName);
     } else {
-      engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z);
+      engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z, false, pName);
     }
   }
 
@@ -196,14 +347,17 @@ function startHostedGame(): void {
 
   engine.onGameOver = (winnerId) => {
     host?.broadcastGameOver(winnerId);
-    const isMe = winnerId === host?.getHostPlayerId();
-    showEndScreen(
-      isMe ? 'You Win!' : winnerId ? `${findPlayerName(players, winnerId)} Wins!` : 'Draw!',
-    );
+    const elimOrder = engine?.getEliminationOrder() || [];
+    showEndScreen(winnerId, currentPlayers, elimOrder);
   };
 
+  wireEngineSounds();
   startHudUpdates();
+  hud.setConnectionStatus('connected');
   hud.onLeave = () => showMenu();
+
+  engine.renderOnce();
+  await showCountdown();
   engine.start();
 }
 
@@ -225,35 +379,44 @@ menu.onJoinGame = async (playerName: string, code: string) => {
       lobby.hide();
       canvas.style.display = 'block';
 
+      currentPlayers = gamePlayers.map(p => ({ id: p.id, name: p.name, color: p.color }));
+      isSoloMode = false;
+
       engine = new Engine(canvas, config);
       engine.setAuthoritative(false);
       setupControls();
 
       for (const bs of initialState.balls) {
         const isLocal = bs.id === client!.getPlayerId();
-        engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z, isLocal);
+        const pInfo = gamePlayers.find(p => p.id === bs.id);
+        engine.addBall(bs.id, bs.color, bs.position.x, bs.position.z, isLocal, pInfo?.name);
       }
       engine.applyState(initialState);
 
       engine.onLocalInput = (input) => client?.sendInput(input);
 
+      wireEngineSounds();
       startHudUpdates();
+      hud.setConnectionStatus('connected');
       hud.onLeave = () => showMenu();
-      engine.start();
 
-      client!.onStateUpdate = (state, inputAck) => engine?.applyState(state, inputAck);
+      engine.renderOnce();
+      void showCountdown().then(() => {
+        engine?.start();
 
-      client!.onGameOver = (winnerId) => {
-        engine?.stop();
-        const isMe = winnerId === client?.getPlayerId();
-        showEndScreen(
-          isMe ? 'You Win!' : winnerId ? `${findPlayerName(gamePlayers, winnerId)} Wins!` : 'Draw!',
-        );
-      };
+        client!.onStateUpdate = (state, inputAck) => engine?.applyState(state, inputAck);
+
+        client!.onGameOver = (winnerId) => {
+          engine?.stop();
+          const elimOrder = engine?.getEliminationOrder() || [];
+          showEndScreen(winnerId, currentPlayers, elimOrder);
+        };
+      });
     };
 
     client.onDisconnected = () => {
-      showEndScreen('Disconnected from host');
+      hud.setConnectionStatus('disconnected');
+      showEndScreen(null, currentPlayers, []);
     };
 
     lobby.onLeave = () => showMenu();
