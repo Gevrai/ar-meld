@@ -3,8 +3,8 @@ import type { DataConnection } from 'peerjs';
 import type { NetworkMessage } from './Protocol.js';
 
 const GAME_CODE_PREFIX = 'ballball-';
-const CODE_LENGTH = 5;
-const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_LENGTH = 4;
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 function generateCode(): string {
   let code = '';
